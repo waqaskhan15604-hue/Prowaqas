@@ -1,0 +1,88 @@
+
+// api/networks.js
+// Read-only exchange network/deposit/withdrawal status.
+// Never enable trading or withdrawal permissions on API keys.
+
+const crypto = require("crypto");
+
+function json(data, status = 200) {
+  return Response.json(data, { status });
+}
+
+function sign(query, secret) {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(query)
+    .digest("hex");
+}
+
+async function binanceNetworks() {
+  const key = process.env.BINANCE_API_KEY;
+  const secret = process.env.BINANCE_API_SECRET;
+  if (!key || !secret) throw new Error("Binance read-only API keys missing");
+
+  const timestamp = Date.now();
+  const query = `timestamp=${timestamp}`;
+  const signature = sign(query, secret);
+
+  const response = await fetch(
+    `https://api.binance.com/sapi/v1/capital/config/getall?${query}&signature=${signature}`,
+    { headers: { "X-MBX-APIKEY": key } }
+  );
+
+  if (!response.ok) throw new Error(`Binance API error: ${response.status}`);
+  return response.json();
+}
+
+async function mexcNetworks() {
+  const key = process.env.MEXC_API_KEY;
+  const secret = process.env.MEXC_API_SECRET;
+  if (!key || !secret) throw new Error("MEXC read-only API keys missing");
+
+  const timestamp = Date.now();
+  const query = `timestamp=${timestamp}`;
+  const signature = sign(query, secret);
+
+  const response = await fetch(
+    `https://api.mexc.com/api/v3/capital/config/getall?${query}&signature=${signature}`,
+    { headers: { "X-MEXC-APIKEY": key } }
+  );
+
+  if (!response.ok) throw new Error(`MEXC API error: ${response.status}`);
+  return response.json();
+}
+
+async function publicNetworks(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Exchange API error: ${response.status}`);
+  return response.json();
+}
+
+export default async function handler(request) {
+  try {
+    const results = await Promise.allSettled([
+      binanceNetworks(),
+      mexcNetworks(),
+      publicNetworks("https://api-spot.weex.com/api/v3/coins"),
+      publicNetworks("https://api.bitget.com/api/v3/market/coins")
+    ]);
+
+    const exchanges = {
+      binance: results[0].status === "fulfilled" ? results[0].value : null,
+      mexc: results[1].status === "fulfilled" ? results[1].value : null,
+      weex: results[2].status === "fulfilled" ? results[2].value : null,
+      bitget: results[3].status === "fulfilled" ? results[3].value : null
+    };
+
+    const errors = {};
+    ["binance", "mexc", "weex", "bitget"].forEach((name, index) => {
+      if (results[index].status === "rejected") {
+        errors[name] = results[index].reason?.message || "Request failed";
+      }
+    });
+
+    return json({ exchanges, errors, updatedAt: new Date().toISOString() });
+  } catch (error) {
+    return json({ error: error.message }, 500);
+  }
+}
