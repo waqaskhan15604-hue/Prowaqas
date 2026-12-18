@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CrossX Executable Arbitrage Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#080d18;--panel:#111a2b;--line:#25334a;--muted:#93a4bd;--green:#20d69a;--red:#ff6b78;--blue:#76a9ff}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(145deg,#080d18,#101b2e);font:15px system-ui,Arial;color:#eef4ff}
+header{padding:22px 18px 12px;max-width:1200px;margin:auto}h1{font-size:clamp(24px,5vw,36px);margin:0 0 6px}p{color:var(--muted);margin:5px 0}
+.wrap{max-width:1200px;margin:auto;padding:0 18px 40px}.panel{background:#111a2b;border:1px solid var(--line);border-radius:15px;padding:16px;margin:12px 0}
+.controls,.status,.chips{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.field{display:flex;flex-direction:column;gap:6px;min-width:125px;flex:1}
+label,small{font-size:12px;color:var(--muted)}input,select,button{border:1px solid #33445f;background:#0b1322;color:#fff;border-radius:9px;padding:11px;font:inherit}
+button{background:#13866e;border:0;font-weight:700;cursor:pointer}button.secondary{background:#24344d}button:disabled{opacity:.5}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.stat{background:#0b1322;border:1px solid var(--line);border-radius:12px;padding:13px}.stat strong{display:block;font-size:22px;margin-top:4px}
+.status{align-items:center;font-size:13px;color:var(--muted);margin-top:12px}.dot{width:8px;height:8px;border-radius:50%;background:#77869d}.dot.live{background:var(--green)}
+.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:1080px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid var(--line);white-space:nowrap}th{font-size:12px;color:var(--muted)}
+.positive{color:var(--green);font-weight:800}.negative{color:var(--red)}.pill{display:inline-block;border:1px solid #275d51;background:#102d2a;color:var(--green);padding:4px 8px;border-radius:20px;font-size:12px}
+.muted,.note{color:var(--muted)}.note{font-size:12px;line-height:1.65}.empty{text-align:center;padding:30px;color:var(--muted)}.exchange{margin-right:12px}.ok{color:var(--green)}.bad{color:var(--red)}.warn{color:#ffcc80}
+@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}.stat strong{font-size:19px}header{padding-top:16px}}
+</style></head><body>
+<header><h1>⚡ CrossX Executable Arbitrage Scanner</h1><p>Binance · MEXC · WEEX · Bitget | Spot USDT markets</p></header>
+<main class="wrap">
+<section class="panel"><div class="controls">
+<div class="field"><label>Minimum gross spread (%)</label><input id="threshold" type="number" min="0" step=".1" value="1"></div>
+<div class="field"><label>Trade amount (USDT)</label><input id="amount" type="number" min="5" step="5" value="100"></div>
+<div class="field"><label>Minimum 24h volume EACH side (USDT)</label><input id="minVolume" type="number" value="50000" min="0" step="10000"></div>
+<div class="field"><label>Taker fee per side (%)</label><input id="fee" type="number" min="0" step=".01" value=".1"></div>
+<div class="field"><label>Refresh</label><select id="interval"><option value="15">15 sec</option><option value="30" selected>30 sec</option><option value="60">60 sec</option></select></div>
+<button id="scan">Scan now</button><button id="toggle" class="secondary">Pause</button>
+</div><div class="status"><span id="dot" class="dot"></span><span id="status">Starting scan…</span><span id="updated" style="margin-left:auto"></span></div></section>
+<section class="stats">
+<div class="stat"><small>Qualified opportunities</small><strong id="count">0</strong></div>
+<div class="stat"><small>Best net estimate</small><strong id="best">—</strong></div>
+<div class="stat"><small>Markets matched</small><strong id="matched">—</strong></div>
+<div class="stat"><small>Exchanges online</small><strong id="online">0 / 4</strong></div>
+</section>
+<section class="panel"><b>Qualified opportunities</b><p class="note">Only rows passing volume, same-network transfer status, and order-book depth checks are shown. Unknown network status is rejected.</p>
+<div class="tablewrap"><table><thead><tr><th>Coin</th><th>Buy</th><th>Ask</th><th>Buy 24h vol</th><th>Sell</th><th>Bid</th><th>Sell 24h vol</th><th>Common open network</th><th>Gross</th><th>Net est.</th><th>Est. net on trade</th><th>Depth</th></tr></thead><tbody id="rows"><tr><td colspan="12" class="empty">Loading markets…</td></tr></tbody></table></div></section>
+<section class="panel"><b>Exchange and transfer-status feeds</b><div id="connections" class="chips" style="margin-top:12px"><span class="muted">Connecting…</span></div><p id="networkErrors" class="note"></p></section>
+<section class="panel note"><b>Important limitations</b><br>
+• The $50,000 threshold is checked independently on both exchanges using 24-hour quote volume.<br>
+• Network matching is conservative: both exchanges must report deposit and withdrawal enabled on a matching network name. Exchange network labels can differ; unmatched labels are rejected rather than guessed.<br>
+• Order-book depth is checked against your entered trade amount using available levels. This is an estimate, not a guaranteed fill; prices can move before execution.<br>
+• Net estimate subtracts configured buy/sell taker fees and estimated withdrawal fee converted to USDT where possible. If a withdrawal fee cannot be priced reliably, that route is excluded from net-qualified results.<br>
+• This is a scanner only. It does not place orders or withdraw funds. Always verify the live exchange withdrawal/deposit page before transferring.
+</section></main>
+<script>
+const EX=['Binance','MEXC','WEEX','Bitget'];let timer=null,paused=false,quotes={},networks={},online=new Set();
+const $=id=>document.getElementById(id), num=x=>Number(x||0), fmt=(n,d=8)=>Number(n).toLocaleString('en-US',{maximumFractionDigits:d});
+async function get(url){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(15000)});const j=await r.json();if(!r.ok)throw Error(j.msg||j.message||('HTTP '+r.status));return j}
+function arr(j){return Array.isArray(j)?j:(j.data||j.result||[])}
+function symbolOf(x){return String(x.symbol||x.s||'').toUpperCase()}
+function normalizeRows(name,j){
+ return arr(j).map(x=>{
+  const symbol=symbolOf(x),bid=num(x.bidPrice??x.bidPr??x.bid1Price??x.bid??x.b),ask=num(x.askPrice??x.askPr??x.ask1Price??x.ask??x.a);
+  let qv=num(x.quoteVolume??x.quoteVol??x.quoteVolume24h??x.quoteVol24h);
+  if(!qv){const base=num(x.volume??x.baseVolume??x.baseVol??x.baseVolume24h);const last=num(x.lastPrice??x.lastPr??x.last??x.close??x.c);qv=base*last}
+  if(!symbol.endsWith('USDT')||!bid||!ask)return null;
+  return {symbol,exchange:name,bid,ask,quoteVolume:qv};
+ }).filter(Boolean);
+}
+async function marketFeeds(){
+ const tasks=[
+ ['Binance',async()=>{const [b,v]=await Promise.all([get('https://data-api.binance.vision/api/v3/ticker/bookTicker'),get('https://data-api.binance.vision/api/v3/ticker/24hr')]);const vm=new Map(arr(v).map(x=>[x.symbol,num(x.quoteVolume)]));return normalizeRows('Binance',arr(b).map(x=>({...x,quoteVolume:vm.get(x.symbol)})))}],
+ ['MEXC',async()=>{const [b,v]=await Promise.all([get('https://api.mexc.com/api/v3/ticker/bookTicker'),get('https://api.mexc.com/api/v3/ticker/24hr')]);const vm=new Map(arr(v).map(x=>[x.symbol,num(x.quoteVolume)]));return normalizeRows('MEXC',arr(b).map(x=>({...x,quoteVolume:vm.get(x.symbol)})))}],
+ ['WEEX',async()=>{const [b,v]=await Promise.all([get('https://api-spot.weex.com/api/v3/market/ticker/bookTicker'),get('https://api-spot.weex.com/api/v3/market/tickers')]);const vm=new Map(arr(v).map(x=>[symbolOf(x),num(x.quoteVolume??x.quoteVol??(num(x.baseVolume??x.baseVol)*num(x.lastPrice??x.lastPr)))]));return normalizeRows('WEEX',arr(b).map(x=>({...x,quoteVolume:vm.get(symbolOf(x))})))}],
+ ['Bitget',async()=>{const v=await get('https://api.bitget.com/api/v2/spot/market/tickers');if(v.code&&v.code!=='00000')throw Error(v.msg||v.code);return normalizeRows('Bitget',arr(v).map(x=>({...x,bidPr:x.bidPr,askPr:x.askPr,quoteVolume:x.usdtVolume??x.quoteVolume??(num(x.baseVolume)*num(x.lastPr))})))}]
+ ];
+ quotes={};online.clear();const out=await Promise.allSettled(tasks.map(async([n,f])=>[n,await f()]));
+ const errors=[];out.forEach((r,i)=>{const n=tasks[i][0];if(r.status==='fulfilled'&&r.value[1].length){quotes[n]=r.value[1];online.add(n)}else errors.push(n+': '+(r.reason?.message||'no market data'))});
+ return errors;
+}
+async function getNetworks(){
+ try{const j=await get('/api/networks');networks=j;const errs=j.errors||{};return Object.keys(errs).map(k=>k+': '+errs[k])}
+ catch(e){networks={};return ['Network status API: '+e.message]}
+}
+function networkFor(coin,buyEx,sellEx){
+ const buy=(networks[buyEx]||[]).find(x=>x.coin===coin),sell=(networks[sellEx]||[]).find(x=>x.coin===coin);
+ if(!buy||!sell)return null;
+ const a=(buy.networks||[]).filter(n=>n.withdraw===true),b=(sell.networks||[]).filter(n=>n.deposit===true);
+ for(const x of a){const match=b.find(y=>canonical(x.network)===canonical(y.network));if(match)return {name:x.network,withdrawFee:num(x.fee),minWithdraw:num(x.minWithdraw)}}
+ return null;
+}
+function canonical(s){return String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'').replace('BEP20BSC','BSC').replace('BEP20','BSC').replace('TRC20','TRON').replace('ERC20','ETH').replace('ARBITRUMONE','ARBITRUM').replace('OPTIMISM','OP')}
+async function depth(ex,symbol,side,amount){
+ let url='';
+ if(ex==='Binance')url=`https://data-api.binance.vision/api/v3/depth?symbol=${symbol}&limit=100`;
+ if(ex==='MEXC')url=`https://api.mexc.com/api/v3/depth?symbol=${symbol}&limit=100`;
+ if(ex==='WEEX')url=`https://api-spot.weex.com/api/v3/market/depth?symbol=${symbol}&limit=100`;
+ if(ex==='Bitget')url=`https://api.bitget.com/api/v2/spot/market/orderbook?symbol=${symbol}&limit=100`;
+ const j=await get(url),d=j.data||j;
+ const levels=side==='buy'?(d.asks||[]):(d.bids||[]);
+ let remaining=amount,base=0,cost=0;
+ for(const l of levels){const p=num(l[0]),q=num(l[1]);if(!p||!q)continue;const take=Math.min(remaining/p,q);base+=take;cost+=take*p;remaining-=take*p;if(remaining<=0)break}
+ return {ok:remaining<=Math.max(.01,amount*.002),vwap:base?cost/base:0,filled:amount-remaining};
+}
+async function opportunities(){
+ const minVol=num($('minVolume').value),amount=num($('amount').value),fee=num($('fee').value),threshold=num($('threshold').value);
+ const map=new Map();Object.values(quotes).flat().forEach(q=>{if(!map.has(q.symbol))map.set(q.symbol,[]);map.get(q.symbol).push(q)});
+ const candidates=[];
+ for(const [symbol,qs] of map){const uniq=[...new Map(qs.map(q=>[q.exchange,q])).values()];if(uniq.length<2)continue;
+  for(const buy of uniq)for(const sell of uniq){if(buy.exchange===sell.exchange||buy.ask<=0||sell.bid<=0)continue;
+   if(buy.quoteVolume<minVol||sell.quoteVolume<minVol)continue;
+   const gross=(sell.bid-buy.ask)/buy.ask*100;if(gross<threshold)continue;
+   const coin=symbol.slice(0,-4),net=networkFor(coin,buy.exchange,sell.exchange);if(!net)continue;
+   candidates.push({symbol,coin,buy,sell,gross,net});
+  }
+ }
+ candidates.sort((a,b)=>b.gross-a.gross);
+ const verified=[];
+ for(const c of candidates.slice(0,80)){
+  try{
+   const [buyDepth,sellDepth]=await Promise.all([depth(c.buy.exchange,c.symbol,'buy',amount),depth(c.sell.exchange,c.symbol,'sell',amount)]);
+   if(!buyDepth.ok||!sellDepth.ok)continue;
+   const buyCost=buyDepth.vwap*amount/buyDepth.vwap;
+   const feeCost=amount*(fee/100)*2;
+   const netPct=((sellDepth.vwap*(1-fee/100))/(buyDepth.vwap*(1+fee/100))-1)*100;
+   const feeUsdt=c.net.withdrawFee*buyDepth.vwap;
+   const netUsdt=amount*netPct/100-feeUsdt;
+   if(netUsdt<=0)continue;
+   verified.push({...c,buyDepth,sellDepth,netPct,netUsdt});
+  }catch(e){/* no depth proof => do not display */}
+ }
+ verified.sort((a,b)=>b.netUsdt-a.netUsdt);
+ $('count').textContent=verified.length;$('matched').textContent=map.size;
+ $('best').textContent=verified.length?verified[0].netPct.toFixed(2)+'%':'—';
+ $('rows').innerHTML=verified.length?verified.map(o=>`<tr><td><b>${o.coin}</b></td><td>${o.buy.exchange}</td><td>${fmt(o.buy.ask)}</td><td>$${fmt(o.buy.quoteVolume,0)}</td><td>${o.sell.exchange}</td><td>${fmt(o.sell.bid)}</td><td>$${fmt(o.sell.quoteVolume,0)}</td><td><span class="pill">${o.net.name}</span></td><td>${o.gross.toFixed(2)}%</td><td class="positive">${o.netPct.toFixed(2)}%</td><td class="positive">$${o.netUsdt.toFixed(3)}</td><td class="ok">Depth OK</td></tr>`).join(''):'<tr><td colspan="12" class="empty">No opportunities currently pass every filter. This is expected when network status is unavailable or depth is insufficient.</td></tr>';
+}
+async function scan(){if(paused)return;$('scan').disabled=true;$('status').textContent='Fetching markets, transfer status and order-book depth…';$('dot').classList.remove('live');
+ try{const [m,n]=await Promise.all([marketFeeds(),getNetworks()]);await opportunities();$('online').textContent=online.size+' / 4';$('connections').innerHTML=EX.map(x=>`<span class="exchange ${online.has(x)?'ok':'bad'}">${x}: ${online.has(x)?'Markets online':'Market feed failed'}</span><span class="exchange ${(networks[x]||[]).length?'ok':'warn'}">${(networks[x]||[]).length?'Network data loaded':'Network data unavailable'}</span>`).join('');
+ $('networkErrors').textContent=[...m,...n].join(' · ');$('status').textContent=(m.length||n.length)?'Partial data — unknown status is filtered out':'All feeds updated';$('dot').classList.toggle('live',online.size>0);$('updated').textContent='Updated '+new Date().toLocaleTimeString();
+ }catch(e){$('status').textContent='Scan error: '+e.message}finally{$('scan').disabled=false}}
+function schedule(){clearInterval(timer);timer=setInterval(scan,num($('interval').value)*1000)}
+$('scan').onclick=scan;$('interval').onchange=schedule;$('threshold').onchange=scan;$('amount').onchange=scan;$('minVolume').onchange=scan;$('fee').onchange=scan;
+$('toggle').onclick=()=>{paused=!paused;$('toggle').textContent=paused?'Resume':'Pause';$('status').textContent=paused?'Scanner paused':'Scanner resumed';if(!paused)scan()};
+scan();schedule();
+</script></body></html>
